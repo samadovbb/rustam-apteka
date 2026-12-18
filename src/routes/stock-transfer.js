@@ -10,6 +10,7 @@ router.get('/create', StockTransferController.create);
 router.get('/export', StockTransferController.exportToExcel);
 router.post('/', StockTransferController.store);
 router.get('/:id', StockTransferController.view);
+router.put('/:id/notes', StockTransferController.updateNotes);
 router.delete('/:id', StockTransferController.delete);
 
 // API routes

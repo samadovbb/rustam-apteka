@@ -25,9 +25,14 @@
                     <p><strong><%= lang.table.id %>:</strong> #<%= transfer.id %></p>
                     <p><strong><%= lang.stockTransfer.seller %>:</strong> <%= transfer.seller_name %></p>
                     <p><strong><%= lang.common.date %>:</strong> <%= new Date(transfer.transfer_date).toLocaleDateString('ru-RU') %></p>
-                    <% if (transfer.notes) { %>
-                        <p><strong><%= lang.common.notes %>:</strong> <%= transfer.notes %></p>
-                    <% } %>
+                    <p>
+                        <strong><%= lang.common.notes %>:</strong>
+                        <span id="transfer-notes-<%= transfer.id %>" style="white-space: pre-line;"><%= transfer.notes || '' %></span>
+                        <button type="button" onclick="editTransferNotes(this)" data-transfer-id="<%= transfer.id %>"
+                                class="btn btn-sm btn-link" title="<%= transfer.notes ? 'Izohni tahrirlash' : 'Izoh qo\'shish' %>" style="padding: 0 5px; font-size: 0.9em;">
+                            ✏️
+                        </button>
+                    </p>
                 </div>
 
                 <div class="table-responsive">
@@ -62,6 +67,51 @@
 <%- include('../partials/footer') %>
 
 <script>
+// Add or change the comment of a transfer
+async function editTransferNotes(button) {
+    const id = button.dataset.transferId;
+    const display = document.getElementById('transfer-notes-' + id);
+    const current = display ? display.textContent.trim() : '';
+
+    const { value: notes, isConfirmed } = await Swal.fire({
+        title: 'O\'tkazma #' + id + ' izohi',
+        input: 'textarea',
+        inputValue: current,
+        inputPlaceholder: 'Izoh yozing...',
+        inputAttributes: { maxlength: '2000' },
+        showCancelButton: true,
+        confirmButtonText: 'Saqlash',
+        cancelButtonText: 'Bekor qilish',
+        confirmButtonColor: '#2563eb'
+    });
+
+    if (!isConfirmed) {
+        return;
+    }
+
+    try {
+        const response = await fetch(`/stock-transfer/${id}/notes`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ notes: notes || '' })
+        });
+        const data = await response.json();
+
+        if (data.success) {
+            if (display) {
+                display.textContent = data.notes;
+            }
+            button.title = data.notes ? 'Izohni tahrirlash' : 'Izoh qo\'shish';
+            Swal.fire({ icon: 'success', title: data.message, timer: 1200, showConfirmButton: false });
+        } else {
+            Swal.fire('Xato!', data.error, 'error');
+        }
+    } catch (error) {
+        console.error('Error:', error);
+        Swal.fire('Xato!', 'Izohni saqlashda xatolik yuz berdi', 'error');
+    }
+}
+
 async function deleteTransfer(id) {
     const result = await Swal.fire({
         title: 'Ishonchingiz komilmi?',

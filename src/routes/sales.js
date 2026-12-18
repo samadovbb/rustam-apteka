@@ -31,6 +31,10 @@ router.put('/:id/profit-given', SalesController.toggleProfitGiven);
 router.put('/:id/item/:item_id/price', SalesController.updateItemPrice);
 router.get('/:id/item/:item_id/price-history', SalesController.getItemPriceHistory);
 
+// Add an extra product to an existing sale, change an item's quantity by hand
+router.post('/:id/items', SalesController.addItem);
+router.put('/:id/item/:item_id/quantity', SalesController.updateItemQuantity);
+
 // API routes
 router.get('/api/seller/:seller_id/inventory', SalesController.getSellerInventory);
 router.get('/api/latest-date', SalesController.getLatestDate);

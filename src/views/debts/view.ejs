@@ -16,6 +16,9 @@
                 <div class="card-header">
                     <h3 class="card-title"><%= lang.debts.debtDetails %></h3>
                     <div>
+                        <a href="/sales/<%= debt.sale_id %>?add_item=1" class="btn btn-primary" style="margin-right: 10px;" title="Shu qarzning savdosiga qo'shimcha tovar qo'shish (qarz summasi ortadi)">
+                            ➕ Tovar qo'shish
+                        </a>
                         <a href="/debts/<%= debt.id %>/export" class="btn btn-success" style="margin-right: 10px; background-color: #28a745;">
                             📊 Excel ga eksport qilish
                         </a>

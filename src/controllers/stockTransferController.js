@@ -210,6 +210,21 @@ class StockTransferController {
         }
     }
 
+    // Add or change the comment of a stock transfer
+    static async updateNotes(req, res) {
+        try {
+            const result = await StockTransfer.updateNotes(req.params.id, req.body.notes, req.user);
+            res.json({
+                success: true,
+                message: result.notes ? 'Izoh saqlandi' : 'Izoh olib tashlandi',
+                notes: result.notes || ''
+            });
+        } catch (error) {
+            console.error('Update stock transfer notes error:', error);
+            res.status(500).json({ success: false, error: error.message });
+        }
+    }
+
     // Delete a stock transfer
     static async delete(req, res) {
         try {

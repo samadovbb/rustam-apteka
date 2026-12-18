@@ -235,6 +235,37 @@ class StockTransfer {
         return results[0]?.latest_date || null;
     }
 
+    /**
+     * O'tkazma izohini qo'shadi yoki o'zgartiradi (bo'sh matn izohni olib tashlaydi).
+     * Faqat izoh o'zgaradi — tovarlar va qoldiqlarga tegilmaydi.
+     */
+    static async updateNotes(id, notes, user = null) {
+        const AuditLog = require('./AuditLog');
+
+        const transfers = await query('SELECT * FROM stock_transfers WHERE id = ?', [id]);
+        if (!transfers[0]) {
+            throw new Error('O\'tkazma topilmadi');
+        }
+
+        const oldNotes = transfers[0].notes || null;
+        const newNotes = (notes === null || notes === undefined || String(notes).trim() === '')
+            ? null
+            : String(notes).trim();
+
+        if (newNotes !== null && newNotes.length > 2000) {
+            throw new Error('Izoh juda uzun (eng ko\'pi 2000 ta belgi)');
+        }
+
+        if (oldNotes === newNotes) {
+            return { notes: newNotes, changed: false };
+        }
+
+        await query('UPDATE stock_transfers SET notes = ? WHERE id = ?', [newNotes, id]);
+        await AuditLog.log('stock_transfers', id, 'update', { notes: oldNotes }, { notes: newNotes }, user);
+
+        return { notes: newNotes, changed: true };
+    }
+
     static async delete(id, user = null) {
         const AuditLog = require('./AuditLog');
 

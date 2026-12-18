@@ -864,6 +864,268 @@ class Sale {
         });
     }
 
+    /**
+     * Savdo tarkibi o'zgargandan keyin (tovar qo'shildi yoki soni o'zgardi) savdoning
+     * umumiy summasi, holati va qarzini qayta hisoblaydi. Tranzaksiya ichida chaqiriladi.
+     *
+     * amountDiff — tarkib summasi qanchaga o'zgargani (musbat: qo'shildi, manfiy: kamaydi).
+     * Qarz bo'lsa — shu farq qarzga (joriy va asl summaga) qo'shiladi; qarz bo'lmasa va
+     * to'lanmagan qoldiq paydo bo'lsa — yangi qarz ochiladi (ustamasiz, muddati bugundan).
+     */
+    static async recalculateAfterItemsChange(conn, sale, amountDiff) {
+        const [totals] = await conn.execute(
+            'SELECT COALESCE(SUM(quantity * unit_price), 0) as new_total FROM sale_items WHERE sale_id = ?',
+            [sale.id]
+        );
+        const newTotalAmount = parseFloat(totals[0].new_total || 0);
+        const paidAmount = parseFloat(sale.paid_amount);
+
+        const [debts] = await conn.execute('SELECT * FROM debts WHERE sale_id = ? LIMIT 1', [sale.id]);
+        const debt = debts[0] || null;
+
+        let newDebtCurrent = null;
+        let debtCreated = false;
+
+        if (debt) {
+            newDebtCurrent = Math.max(0, parseFloat(debt.current_amount) + amountDiff);
+            const newDebtOriginal = Math.max(0, parseFloat(debt.original_amount) + amountDiff);
+            // Bekor qilingan qarzning holatiga tegilmaydi, faqat summalari to'g'rilanadi
+            const debtStatus = debt.status === 'cancelled'
+                ? 'cancelled'
+                : (newDebtCurrent <= 0 ? 'paid' : 'active');
+
+            await conn.execute(
+                'UPDATE debts SET current_amount = ?, original_amount = ?, status = ? WHERE id = ?',
+                [newDebtCurrent, newDebtOriginal, debtStatus, debt.id]
+            );
+        } else {
+            const remaining = newTotalAmount - paidAmount;
+            if (amountDiff > 0 && remaining > 0) {
+                await conn.execute(
+                    `INSERT INTO debts
+                     (sale_id, customer_id, original_amount, current_amount, markup_type,
+                      markup_value, grace_period_months, grace_end_date)
+                     VALUES (?, ?, ?, ?, NULL, NULL, 0, CURDATE())`,
+                    [sale.id, sale.customer_id, remaining, remaining]
+                );
+                newDebtCurrent = remaining;
+                debtCreated = true;
+            }
+        }
+
+        const remainingNow = newDebtCurrent !== null ? newDebtCurrent : (newTotalAmount - paidAmount);
+        let newStatus = 'unpaid';
+        if (remainingNow <= 0) {
+            newStatus = 'paid';
+        } else if (paidAmount > 0) {
+            newStatus = 'partial';
+        }
+
+        await conn.execute(
+            'UPDATE sales SET total_amount = ?, status = ? WHERE id = ?',
+            [newTotalAmount, newStatus, sale.id]
+        );
+
+        return { newTotalAmount, newStatus, remaining: remainingNow, debtCreated };
+    }
+
+    /**
+     * Mavjud savdoga (va uning qarziga) qo'shimcha tovar qo'shadi.
+     * Tovar savdoning sotuvchisi qo'lidagi qoldiqdan olinadi.
+     */
+    static async addItem(saleId, productId, quantity, unitPrice, user = null) {
+        const AuditLog = require('./AuditLog');
+
+        quantity = parseInt(quantity);
+        unitPrice = Math.round(parseFloat(unitPrice) * 100) / 100;
+
+        if (!Number.isInteger(quantity) || quantity < 1) {
+            throw new Error('Miqdor 1 yoki undan katta butun son bo\'lishi kerak');
+        }
+        if (isNaN(unitPrice) || unitPrice < 0) {
+            throw new Error('Narx to\'g\'ri kiritilishi kerak');
+        }
+
+        const result = await transaction(async (conn) => {
+            const [sales] = await conn.execute('SELECT * FROM sales WHERE id = ? FOR UPDATE', [saleId]);
+            if (!sales[0]) {
+                throw new Error('Savdo topilmadi');
+            }
+            const sale = sales[0];
+
+            const [products] = await conn.execute(
+                'SELECT id, name, purchase_price, last_price_update_at FROM products WHERE id = ?',
+                [productId]
+            );
+            if (!products[0]) {
+                throw new Error('Mahsulot topilmadi');
+            }
+            const product = products[0];
+
+            // Sotuvchida yetarli qoldiq bormi
+            const [sellerInv] = await conn.execute(
+                'SELECT quantity FROM seller_inventory WHERE seller_id = ? AND product_id = ? FOR UPDATE',
+                [sale.seller_id, productId]
+            );
+            const available = sellerInv[0] ? parseInt(sellerInv[0].quantity) : 0;
+            if (available < quantity) {
+                throw new Error(`«${product.name}»: sotuvchida faqat ${available} ta bor, ${quantity} ta qo'shib bo'lmaydi`);
+            }
+
+            // Shu tovar shu narxda savdoda bo'lsa — uning soni ortadi, bo'lmasa yangi qator
+            const [existing] = await conn.execute(
+                'SELECT id, quantity FROM sale_items WHERE sale_id = ? AND product_id = ? AND unit_price = ? LIMIT 1',
+                [saleId, productId, unitPrice]
+            );
+
+            let saleItemId;
+            if (existing[0]) {
+                saleItemId = existing[0].id;
+                await conn.execute(
+                    'UPDATE sale_items SET quantity = quantity + ? WHERE id = ?',
+                    [quantity, saleItemId]
+                );
+            } else {
+                const [inserted] = await conn.execute(
+                    `INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, purchase_price_at_sale, intake_date)
+                     VALUES (?, ?, ?, ?, ?, ?)`,
+                    [saleId, productId, quantity, unitPrice, product.purchase_price || 0, product.last_price_update_at || null]
+                );
+                saleItemId = inserted.insertId;
+            }
+
+            await conn.execute(
+                'UPDATE seller_inventory SET quantity = quantity - ? WHERE seller_id = ? AND product_id = ?',
+                [quantity, sale.seller_id, productId]
+            );
+
+            const amountDiff = quantity * unitPrice;
+            const totals = await Sale.recalculateAfterItemsChange(conn, sale, amountDiff);
+
+            return {
+                saleItemId,
+                productName: product.name,
+                quantity,
+                unitPrice,
+                amountDiff,
+                oldTotalAmount: parseFloat(sale.total_amount),
+                ...totals
+            };
+        });
+
+        await AuditLog.log(
+            'sales', saleId, 'update',
+            { total_amount: result.oldTotalAmount },
+            {
+                total_amount: result.newTotalAmount,
+                item_added: {
+                    sale_item_id: result.saleItemId,
+                    product_id: parseInt(productId),
+                    product_name: result.productName,
+                    quantity: result.quantity,
+                    unit_price: result.unitPrice
+                },
+                debt_created: result.debtCreated
+            },
+            user
+        );
+
+        return result;
+    }
+
+    /**
+     * Savdodagi tovar sonini qo'lda o'zgartiradi. Farq sotuvchi qoldig'idan olinadi
+     * (ko'paysa) yoki unga qaytariladi (kamaysa); savdo summasi va qarz qayta hisoblanadi.
+     */
+    static async updateItemQuantity(saleId, saleItemId, newQuantity, user = null) {
+        const AuditLog = require('./AuditLog');
+
+        newQuantity = parseInt(newQuantity);
+        if (!Number.isInteger(newQuantity) || newQuantity < 1) {
+            throw new Error('Miqdor 1 yoki undan katta butun son bo\'lishi kerak. Tovarni butunlay olib tashlash uchun «Mahsulotlarni qaytarish»dan foydalaning');
+        }
+
+        const result = await transaction(async (conn) => {
+            const [sales] = await conn.execute('SELECT * FROM sales WHERE id = ? FOR UPDATE', [saleId]);
+            if (!sales[0]) {
+                throw new Error('Savdo topilmadi');
+            }
+            const sale = sales[0];
+
+            const [items] = await conn.execute(
+                `SELECT si.*, p.name as product_name
+                 FROM sale_items si
+                 JOIN products p ON si.product_id = p.id
+                 WHERE si.id = ? AND si.sale_id = ?`,
+                [saleItemId, saleId]
+            );
+            if (!items[0]) {
+                throw new Error('Savdo mahsuloti topilmadi');
+            }
+            const item = items[0];
+            const oldQuantity = parseInt(item.quantity);
+            const unitPrice = parseFloat(item.unit_price);
+            const quantityDiff = newQuantity - oldQuantity;
+
+            if (quantityDiff === 0) {
+                throw new Error('Yangi miqdor eski miqdor bilan bir xil');
+            }
+
+            if (quantityDiff > 0) {
+                const [sellerInv] = await conn.execute(
+                    'SELECT quantity FROM seller_inventory WHERE seller_id = ? AND product_id = ? FOR UPDATE',
+                    [sale.seller_id, item.product_id]
+                );
+                const available = sellerInv[0] ? parseInt(sellerInv[0].quantity) : 0;
+                if (available < quantityDiff) {
+                    throw new Error(`«${item.product_name}»: sotuvchida faqat ${available} ta bor, yana ${quantityDiff} ta qo'shib bo'lmaydi`);
+                }
+
+                await conn.execute(
+                    'UPDATE seller_inventory SET quantity = quantity - ? WHERE seller_id = ? AND product_id = ?',
+                    [quantityDiff, sale.seller_id, item.product_id]
+                );
+            } else {
+                // Kamaygan qismi sotuvchi qoldig'iga qaytadi
+                await conn.execute(
+                    `INSERT INTO seller_inventory (seller_id, product_id, quantity, seller_price)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)`,
+                    [sale.seller_id, item.product_id, -quantityDiff, unitPrice]
+                );
+            }
+
+            await conn.execute('UPDATE sale_items SET quantity = ? WHERE id = ?', [newQuantity, saleItemId]);
+
+            const amountDiff = quantityDiff * unitPrice;
+            const totals = await Sale.recalculateAfterItemsChange(conn, sale, amountDiff);
+
+            return {
+                productName: item.product_name,
+                oldQuantity,
+                newQuantity,
+                unitPrice,
+                amountDiff,
+                oldTotalAmount: parseFloat(sale.total_amount),
+                ...totals
+            };
+        });
+
+        await AuditLog.log(
+            'sale_items', saleItemId, 'update',
+            { sale_id: parseInt(saleId), quantity: result.oldQuantity, sale_total_amount: result.oldTotalAmount },
+            {
+                sale_id: parseInt(saleId),
+                quantity: result.newQuantity,
+                sale_total_amount: result.newTotalAmount,
+                debt_created: result.debtCreated
+            },
+            user
+        );
+
+        return result;
+    }
+
     static async getItemPriceHistory(saleItemId) {
         const sql = `
             SELECT sph.*, si.product_id, p.name as product_name

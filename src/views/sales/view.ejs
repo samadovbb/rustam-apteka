@@ -63,7 +63,10 @@
 
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
                     <h4 style="margin: 0;"><%= lang.sales.products %></h4>
-                    <button onclick="showReturnDialog(<%= sale.id %>)" class="btn btn-warning">Mahsulotlarni qaytarish</button>
+                    <div>
+                        <button onclick="addSaleItem(<%= sale.id %>, <%= sale.seller_id %>)" class="btn btn-primary" style="margin-right: 10px;">➕ Tovar qo'shish</button>
+                        <button onclick="showReturnDialog(<%= sale.id %>)" class="btn btn-warning">Mahsulotlarni qaytarish</button>
+                    </div>
                 </div>
                 <div class="table-responsive">
                     <table id="items-table">
@@ -93,7 +96,18 @@
                                     </td>
                                     <td><%= item.product_name %></td>
                                     <td><%= item.barcode %></td>
-                                    <td><%= item.quantity %></td>
+                                    <td>
+                                        <%= item.quantity %>
+                                        <button onclick="editItemQuantity(this)" class="btn btn-sm btn-link edit-quantity-btn"
+                                                data-sale-id="<%= sale.id %>"
+                                                data-item-id="<%= item.id %>"
+                                                data-product-name="<%= item.product_name %>"
+                                                data-quantity="<%= item.quantity %>"
+                                                data-unit-price="<%= parseFloat(item.unit_price || 0) %>"
+                                                title="Sonini tahrirlash" style="padding: 0 5px; font-size: 0.9em;">
+                                            ✏️
+                                        </button>
+                                    </td>
                                     <td id="price-display-<%= item.id %>">
                                         <span>$<%= parseFloat(item.unit_price || 0).toFixed(2) %></span>
                                         <% if (item.original_unit_price && parseFloat(item.original_unit_price) !== parseFloat(item.unit_price)) { %>
@@ -851,6 +865,248 @@ async function editItemPrice(saleId, itemId, productName, currentPrice) {
             Swal.fire('Xato!', 'Narxni yangilashda xatolik yuz berdi', 'error');
         }
     }
+}
+
+// Escape text before putting it into dialog HTML
+function escapeHtml(text) {
+    return String(text == null ? '' : text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// Change the quantity of a sale item by hand (debt and totals are recalculated on the server)
+async function editItemQuantity(button) {
+    const saleId = button.dataset.saleId;
+    const itemId = button.dataset.itemId;
+    const productName = button.dataset.productName;
+    const currentQuantity = parseInt(button.dataset.quantity);
+    const unitPrice = parseFloat(button.dataset.unitPrice);
+
+    const { value: newQuantity } = await Swal.fire({
+        title: 'Tovar sonini tahrirlash',
+        html:
+            `<div style="text-align: left; padding: 10px;">` +
+            `<p><strong>Mahsulot:</strong> ${escapeHtml(productName)}</p>` +
+            `<p><strong>Joriy soni:</strong> ${currentQuantity} ta × $${unitPrice.toFixed(2)}</p>` +
+            `<hr>` +
+            `<label for="swal-new-quantity" style="display: block; margin-bottom: 5px; font-weight: bold;">Yangi soni:</label>` +
+            `<input id="swal-new-quantity" type="number" step="1" min="1" class="swal2-input" value="${currentQuantity}" style="margin: 0; width: 100%;">` +
+            `<p id="swal-quantity-effect" style="margin-top: 10px; color: #666;"></p>` +
+            `<p style="margin-top: 10px; color: #666; font-size: 0.85em;">Ko'paytirilsa — farq sotuvchi qoldig'idan olinadi, kamaytirilsa — sotuvchiga qaytadi. Umumiy summa va qarz qayta hisoblanadi.</p>` +
+            `</div>`,
+        focusConfirm: false,
+        showCancelButton: true,
+        confirmButtonText: 'Saqlash',
+        cancelButtonText: 'Bekor qilish',
+        confirmButtonColor: '#2563eb',
+        didOpen: () => {
+            const input = document.getElementById('swal-new-quantity');
+            const effect = document.getElementById('swal-quantity-effect');
+            const show = () => {
+                const quantity = parseInt(input.value);
+                if (!quantity || quantity < 1 || quantity === currentQuantity) {
+                    effect.textContent = '';
+                    return;
+                }
+                const diff = (quantity - currentQuantity) * unitPrice;
+                effect.textContent = `Summa ${diff > 0 ? 'ortadi: +' : 'kamayadi: −'}$${Math.abs(diff).toFixed(2)}`;
+                effect.style.color = diff > 0 ? '#dc2626' : '#16a34a';
+            };
+            input.addEventListener('input', show);
+            input.focus();
+            input.select();
+        },
+        preConfirm: () => {
+            const raw = document.getElementById('swal-new-quantity').value;
+            const quantity = Number(raw);
+
+            if (!raw || !Number.isInteger(quantity) || quantity < 1) {
+                Swal.showValidationMessage('Miqdor 1 yoki undan katta butun son bo\'lishi kerak');
+                return false;
+            }
+
+            if (quantity === currentQuantity) {
+                Swal.showValidationMessage('Yangi miqdor eski miqdor bilan bir xil');
+                return false;
+            }
+
+            return quantity;
+        }
+    });
+
+    if (newQuantity) {
+        try {
+            const response = await fetch(`/sales/${saleId}/item/${itemId}/quantity`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ quantity: newQuantity })
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                Swal.fire('Yangilandi!', escapeHtml(data.message), 'success')
+                    .then(() => window.location.reload());
+            } else {
+                Swal.fire('Xato!', escapeHtml(data.error), 'error');
+            }
+        } catch (error) {
+            console.error('Error:', error);
+            Swal.fire('Xato!', 'Miqdorni yangilashda xatolik yuz berdi', 'error');
+        }
+    }
+}
+
+// Add an extra product to this sale (taken from the seller's stock; the debt grows by its cost)
+async function addSaleItem(saleId, sellerId) {
+    let inventory;
+    try {
+        const response = await fetch(`/sales/api/seller/${sellerId}/inventory`);
+        inventory = await response.json();
+    } catch (error) {
+        console.error('Error:', error);
+        Swal.fire('Xato!', 'Sotuvchi qoldig\'ini yuklashda xatolik yuz berdi', 'error');
+        return;
+    }
+
+    if (!Array.isArray(inventory) || inventory.length === 0) {
+        Swal.fire('Diqqat!', 'Bu savdoning sotuvchisida qoldiq yo\'q. Avval sotuvchiga tovar o\'tkazing.', 'warning');
+        return;
+    }
+
+    const optionsHtml = inventory.map(row =>
+        `<option value="${row.product_id}" data-price="${parseFloat(row.seller_price || 0)}" data-available="${parseInt(row.quantity)}">` +
+        `${escapeHtml(row.product_name)} — ${parseInt(row.quantity)} ta, $${parseFloat(row.seller_price || 0).toFixed(2)}` +
+        `</option>`
+    ).join('');
+
+    const { value: formValues } = await Swal.fire({
+        title: 'Savdoga tovar qo\'shish',
+        width: '640px',
+        html:
+            `<div style="text-align: left; padding: 10px;">` +
+            `<label for="swal-item-search" style="display: block; margin-bottom: 5px; font-weight: bold;">Mahsulot (sotuvchi qoldig'idan):</label>` +
+            `<input id="swal-item-search" type="text" class="swal2-input" placeholder="Nomi bo'yicha qidirish..." style="margin: 0 0 8px 0; width: 100%;">` +
+            `<select id="swal-item-product" class="swal2-select" size="7" style="margin: 0; width: 100%; height: auto; padding: 4px;">${optionsHtml}</select>` +
+            `<div style="display: flex; gap: 12px; margin-top: 15px;">` +
+            `<div style="flex: 1;">` +
+            `<label for="swal-item-quantity" style="display: block; margin-bottom: 5px; font-weight: bold;">Soni:</label>` +
+            `<input id="swal-item-quantity" type="number" step="1" min="1" class="swal2-input" value="1" style="margin: 0; width: 100%;">` +
+            `</div>` +
+            `<div style="flex: 1;">` +
+            `<label for="swal-item-price" style="display: block; margin-bottom: 5px; font-weight: bold;">Narxi ($):</label>` +
+            `<input id="swal-item-price" type="number" step="0.01" min="0" class="swal2-input" style="margin: 0; width: 100%;">` +
+            `</div>` +
+            `</div>` +
+            `<p id="swal-item-total" style="margin-top: 12px; font-weight: bold;"></p>` +
+            `<p style="margin-top: 6px; color: #666; font-size: 0.85em;">Tovar sotuvchi qoldig'idan olinadi; uning summasi savdoning umumiy summasiga va qarziga qo'shiladi. To'lov bo'lsa — keyin «To'lov qo'shish» orqali kiritiladi.</p>` +
+            `</div>`,
+        focusConfirm: false,
+        showCancelButton: true,
+        confirmButtonText: 'Qo\'shish',
+        cancelButtonText: 'Bekor qilish',
+        confirmButtonColor: '#2563eb',
+        didOpen: () => {
+            const search = document.getElementById('swal-item-search');
+            const select = document.getElementById('swal-item-product');
+            const quantity = document.getElementById('swal-item-quantity');
+            const price = document.getElementById('swal-item-price');
+            const total = document.getElementById('swal-item-total');
+            const allOptions = Array.from(select.options);
+
+            const showTotal = () => {
+                const q = parseInt(quantity.value);
+                const p = parseFloat(price.value);
+                total.textContent = (q > 0 && p >= 0) ? `Jami: $${(q * p).toFixed(2)}` : '';
+            };
+
+            select.addEventListener('change', () => {
+                const option = select.options[select.selectedIndex];
+                if (option) {
+                    price.value = parseFloat(option.dataset.price).toFixed(2);
+                    quantity.max = option.dataset.available;
+                }
+                showTotal();
+            });
+
+            search.addEventListener('input', () => {
+                const text = search.value.trim().toLowerCase();
+                const selected = select.value;
+                select.innerHTML = '';
+                allOptions
+                    .filter(option => !text || option.textContent.toLowerCase().includes(text))
+                    .forEach(option => select.appendChild(option));
+                select.value = selected;
+            });
+
+            quantity.addEventListener('input', showTotal);
+            price.addEventListener('input', showTotal);
+            search.focus();
+        },
+        preConfirm: () => {
+            const select = document.getElementById('swal-item-product');
+            const option = select.options[select.selectedIndex];
+            const rawQuantity = document.getElementById('swal-item-quantity').value;
+            const quantity = Number(rawQuantity);
+            const price = parseFloat(document.getElementById('swal-item-price').value);
+
+            if (!option) {
+                Swal.showValidationMessage('Mahsulotni tanlang');
+                return false;
+            }
+
+            if (!rawQuantity || !Number.isInteger(quantity) || quantity < 1) {
+                Swal.showValidationMessage('Miqdor 1 yoki undan katta butun son bo\'lishi kerak');
+                return false;
+            }
+
+            const available = parseInt(option.dataset.available);
+            if (quantity > available) {
+                Swal.showValidationMessage(`Sotuvchida faqat ${available} ta bor`);
+                return false;
+            }
+
+            if (isNaN(price) || price < 0) {
+                Swal.showValidationMessage('Narx to\'g\'ri kiritilishi kerak');
+                return false;
+            }
+
+            return { product_id: parseInt(option.value), quantity, unit_price: price };
+        }
+    });
+
+    if (formValues) {
+        try {
+            const response = await fetch(`/sales/${saleId}/items`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(formValues)
+            });
+
+            const data = await response.json();
+
+            if (data.success) {
+                Swal.fire('Qo\'shildi!', escapeHtml(data.message), 'success')
+                    .then(() => { window.location.href = `/sales/${saleId}`; });
+            } else {
+                Swal.fire('Xato!', escapeHtml(data.error), 'error');
+            }
+        } catch (error) {
+            console.error('Error:', error);
+            Swal.fire('Xato!', 'Tovar qo\'shishda xatolik yuz berdi', 'error');
+        }
+    }
+}
+
+// Opened from the debt page with ?add_item=1: show the "add product" dialog straight away
+if (new URLSearchParams(window.location.search).get('add_item') === '1') {
+    window.addEventListener('load', () => addSaleItem(<%= sale.id %>, <%= sale.seller_id %>));
 }
 
 // Show price change history

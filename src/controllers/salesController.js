@@ -923,6 +923,57 @@ class SalesController {
         }
     }
 
+    // Add an extra product to an existing sale (and to its debt)
+    static async addItem(req, res) {
+        try {
+            const { product_id, quantity, unit_price } = req.body;
+
+            if (!product_id) {
+                return res.status(400).json({ success: false, error: 'Mahsulot tanlanishi kerak' });
+            }
+            if (unit_price === undefined || unit_price === null || unit_price === '') {
+                return res.status(400).json({ success: false, error: 'Narx kiritilishi kerak' });
+            }
+
+            const result = await Sale.addItem(req.params.id, product_id, quantity, unit_price, req.user);
+
+            res.json({
+                success: true,
+                message: `«${result.productName}» qo'shildi: ${result.quantity} ta × $${result.unitPrice.toFixed(2)} = $${result.amountDiff.toFixed(2)}. ` +
+                    `Yangi umumiy summa: $${result.newTotalAmount.toFixed(2)}, qoldiq qarz: $${Math.max(0, result.remaining).toFixed(2)}` +
+                    (result.debtCreated ? '. Bu savdo uchun yangi qarz ochildi.' : ''),
+                result
+            });
+        } catch (error) {
+            console.error('Add sale item error:', error);
+            res.status(500).json({ success: false, error: error.message });
+        }
+    }
+
+    // Change the quantity of a sale item by hand
+    static async updateItemQuantity(req, res) {
+        try {
+            const { quantity } = req.body;
+
+            if (quantity === undefined || quantity === null || quantity === '') {
+                return res.status(400).json({ success: false, error: 'Yangi miqdor kiritilishi kerak' });
+            }
+
+            const result = await Sale.updateItemQuantity(req.params.id, req.params.item_id, quantity, req.user);
+
+            res.json({
+                success: true,
+                message: `«${result.productName}» soni o'zgartirildi: ${result.oldQuantity} → ${result.newQuantity}. ` +
+                    `Yangi umumiy summa: $${result.newTotalAmount.toFixed(2)}, qoldiq qarz: $${Math.max(0, result.remaining).toFixed(2)}` +
+                    (result.debtCreated ? '. Bu savdo uchun yangi qarz ochildi.' : ''),
+                result
+            });
+        } catch (error) {
+            console.error('Update item quantity error:', error);
+            res.status(500).json({ success: false, error: error.message });
+        }
+    }
+
     // Get sale item price history
     static async getItemPriceHistory(req, res) {
         try {
