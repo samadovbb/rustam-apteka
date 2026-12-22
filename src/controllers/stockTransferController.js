@@ -225,6 +225,30 @@ class StockTransferController {
         }
     }
 
+    // Change the quantity of a transferred product, or return a part of it to the warehouse
+    static async updateItemQuantity(req, res) {
+        try {
+            const isReturn = req.body.is_return === true;
+            const result = await StockTransfer.updateItemQuantity(
+                req.params.id,
+                req.params.item_id,
+                req.body.quantity,
+                { expectedQuantity: req.body.expected_quantity, isReturn },
+                req.user
+            );
+
+            const stocks = `Sotuvchida: ${result.sellerStock} ta, omborda: ${result.warehouseStock} ta.`;
+            const message = isReturn
+                ? `«${result.productName}»: ${-result.quantityDiff} ta omborga qaytarildi. ${stocks}`
+                : `«${result.productName}» soni o'zgartirildi: ${result.oldQuantity} → ${result.newQuantity}. ${stocks}`;
+
+            res.json({ success: true, message, result });
+        } catch (error) {
+            console.error('Update stock transfer item quantity error:', error);
+            res.status(500).json({ success: false, error: error.message });
+        }
+    }
+
     // Delete a stock transfer
     static async delete(req, res) {
         try {

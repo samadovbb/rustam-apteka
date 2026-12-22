@@ -49,7 +49,7 @@ class StockTransfer {
             JOIN sellers s ON st.seller_id = s.id
             LEFT JOIN (
                 SELECT stock_transfer_id,
-                       COUNT(*) as items_count,
+                       SUM(quantity > 0) as items_count,
                        SUM(quantity) as total_quantity,
                        SUM(quantity * seller_price) as total_amount
                 FROM stock_transfer_items
@@ -117,9 +117,14 @@ class StockTransfer {
 
     static async getItems(transferId) {
         const sql = `
-            SELECT sti.*, p.name as product_name, p.barcode
+            SELECT sti.*, p.name as product_name, p.barcode, p.is_deleted as product_is_deleted,
+                   COALESCE(si.quantity, 0) as seller_stock,
+                   COALESCE(wi.quantity, 0) as warehouse_stock
             FROM stock_transfer_items sti
+            JOIN stock_transfers st ON sti.stock_transfer_id = st.id
             JOIN products p ON sti.product_id = p.id
+            LEFT JOIN seller_inventory si ON si.seller_id = st.seller_id AND si.product_id = sti.product_id
+            LEFT JOIN warehouse_inventory wi ON wi.product_id = sti.product_id
             WHERE sti.stock_transfer_id = ?
             ORDER BY p.name ASC
         `;
@@ -266,55 +271,212 @@ class StockTransfer {
         return { notes: newNotes, changed: true };
     }
 
+    /**
+     * O'tkazmadagi tovar sonini o'zgartiradi (qaytarish ham shu yerdan o'tadi).
+     * Kamaysa — farq sotuvchi qoldig'idan omborga qaytadi, shuning uchun sotuvchi qo'lida
+     * hozir boridan ortig'ini (sotib bo'linganini) kamaytirib bo'lmaydi. Ko'paysa — farq
+     * ombordan olinib sotuvchiga beriladi. 0 — hammasi qaytarilgan, qator o'tkazmada qoladi.
+     *
+     * expectedQuantity — foydalanuvchi ekranida ko'rib turgan son; bu orada boshqa joydan
+     * o'zgargan bo'lsa, amal rad etiladi (qaytarish ikki marta hisoblanib ketmasin).
+     */
+    static async updateItemQuantity(transferId, itemId, newQuantity, { expectedQuantity = null, isReturn = false } = {}, user = null) {
+        const AuditLog = require('./AuditLog');
+
+        // Bo'sh qiymat 0 deb o'qilib, hamma tovar qaytib ketmasligi uchun faqat raqamlar qabul qilinadi
+        const wholeNumber = (value) => (/^\d{1,9}$/.test(String(value ?? '').trim()) ? Number(value) : null);
+
+        const quantity = wholeNumber(newQuantity);
+        if (quantity === null) {
+            throw new Error('Miqdor 0 yoki undan katta butun son bo\'lishi kerak');
+        }
+
+        const result = await transaction(async (conn) => {
+            const [transfers] = await conn.execute(
+                'SELECT id, seller_id FROM stock_transfers WHERE id = ? FOR UPDATE',
+                [transferId]
+            );
+            if (!transfers[0]) {
+                throw new Error('O\'tkazma topilmadi');
+            }
+            const sellerId = transfers[0].seller_id;
+
+            const [items] = await conn.execute(
+                'SELECT * FROM stock_transfer_items WHERE id = ? AND stock_transfer_id = ? FOR UPDATE',
+                [itemId, transferId]
+            );
+            if (!items[0]) {
+                throw new Error('O\'tkazmadagi mahsulot topilmadi');
+            }
+            const item = items[0];
+            const oldQuantity = parseInt(item.quantity);
+
+            // Qulflash tartibi create() va qabul qilishdagidek: mahsulot, ombor, keyin sotuvchi
+            const [products] = await conn.execute(
+                'SELECT name, is_deleted FROM products WHERE id = ? LOCK IN SHARE MODE',
+                [item.product_id]
+            );
+            const productName = products[0].name;
+
+            if (expectedQuantity !== null && expectedQuantity !== undefined && wholeNumber(expectedQuantity) !== oldQuantity) {
+                throw new Error(`«${productName}» soni bu orada o'zgargan (hozir ${oldQuantity} ta). Sahifani yangilab, qaytadan urinib ko'ring`);
+            }
+
+            const quantityDiff = quantity - oldQuantity;
+            if (quantityDiff === 0) {
+                throw new Error('Yangi miqdor eski miqdor bilan bir xil');
+            }
+            if (isReturn && quantityDiff > 0) {
+                throw new Error('Qaytarishda miqdor ko\'paymaydi');
+            }
+
+            const [warehouse] = await conn.execute(
+                'SELECT quantity FROM warehouse_inventory WHERE product_id = ? FOR UPDATE',
+                [item.product_id]
+            );
+            const [sellerInv] = await conn.execute(
+                'SELECT quantity FROM seller_inventory WHERE seller_id = ? AND product_id = ? FOR UPDATE',
+                [sellerId, item.product_id]
+            );
+            const warehouseStock = warehouse[0] ? parseInt(warehouse[0].quantity) || 0 : 0;
+            const sellerStock = sellerInv[0] ? parseInt(sellerInv[0].quantity) || 0 : 0;
+
+            if (quantityDiff > 0) {
+                if (products[0].is_deleted) {
+                    throw new Error(`«${productName}» mahsulotlar ro'yxatidan o'chirilgan, uni ko'paytirib bo'lmaydi`);
+                }
+                if (warehouseStock < quantityDiff) {
+                    throw new Error(`«${productName}»: omborda faqat ${warehouseStock} ta bor, yana ${quantityDiff} ta o'tkazib bo'lmaydi`);
+                }
+            } else if (sellerStock < -quantityDiff) {
+                throw new Error(`«${productName}»: sotuvchida faqat ${sellerStock} ta qolgan, ${-quantityDiff} ta qaytarib bo'lmaydi`);
+            }
+
+            await conn.execute(
+                'UPDATE stock_transfer_items SET quantity = ? WHERE id = ?',
+                [quantity, item.id]
+            );
+
+            await conn.execute(
+                `INSERT INTO warehouse_inventory (product_id, quantity)
+                 VALUES (?, ?)
+                 ON DUPLICATE KEY UPDATE quantity = ?`,
+                [item.product_id, warehouseStock - quantityDiff, warehouseStock - quantityDiff]
+            );
+
+            // Sotuvchi narxiga tegilmaydi: keyingi o'tkazmada yangilangan bo'lishi mumkin
+            await conn.execute(
+                `INSERT INTO seller_inventory (seller_id, product_id, quantity, seller_price)
+                 VALUES (?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE quantity = ?`,
+                [sellerId, item.product_id, sellerStock + quantityDiff, item.seller_price, sellerStock + quantityDiff]
+            );
+
+            return {
+                productId: item.product_id,
+                productName,
+                sellerId,
+                oldQuantity,
+                newQuantity: quantity,
+                quantityDiff,
+                sellerStock: sellerStock + quantityDiff,
+                warehouseStock: warehouseStock - quantityDiff
+            };
+        });
+
+        const snapshot = (itemQuantity) => ({
+            item_id: parseInt(itemId),
+            product_id: result.productId,
+            product_name: result.productName,
+            seller_id: result.sellerId,
+            quantity: itemQuantity
+        });
+        await AuditLog.log(
+            'stock_transfers', transferId, 'update',
+            snapshot(result.oldQuantity), { ...snapshot(result.newQuantity), is_return: isReturn }, user
+        );
+
+        return result;
+    }
+
+    // O'tkazmani o'chirish: hamma tovar sotuvchidan omborga qaytadi.
+    // Sotuvchida bitta tovar bo'lsa ham yetmasa (sotilgan bo'lsa), hech narsa o'zgarmaydi:
+    // aks holda sotilgan tovar omborda qayta paydo bo'lardi.
     static async delete(id, user = null) {
         const AuditLog = require('./AuditLog');
 
-        return await transaction(async (conn) => {
-            // Get transfer data for audit log
+        const deleted = await transaction(async (conn) => {
+            // Locked: item quantities can be edited meanwhile
             const [transfers] = await conn.execute(
-                'SELECT * FROM stock_transfers WHERE id = ?',
+                'SELECT * FROM stock_transfers WHERE id = ? FOR UPDATE',
                 [id]
             );
-
             if (!transfers[0]) {
-                throw new Error('Stock transfer not found');
+                throw new Error('O\'tkazma topilmadi');
             }
-
             const transfer = transfers[0];
 
-            // Get items to reverse inventory changes
             const [items] = await conn.execute(
-                'SELECT * FROM stock_transfer_items WHERE stock_transfer_id = ?',
+                'SELECT * FROM stock_transfer_items WHERE stock_transfer_id = ? FOR UPDATE',
                 [id]
             );
 
-            // Reverse inventory changes
+            // Bitta mahsulot bir necha qatorda bo'lishi mumkin; to'liq qaytarilgan (0) qatorlar qoldiqqa ta'sir qilmaydi
+            const totals = new Map();
             for (const item of items) {
-                // Add back to warehouse
-                await conn.execute(
-                    `UPDATE warehouse_inventory
-                     SET quantity = quantity + ?
-                     WHERE product_id = ?`,
-                    [item.quantity, item.product_id]
-                );
+                const quantity = parseInt(item.quantity) || 0;
+                if (quantity > 0) {
+                    totals.set(item.product_id, (totals.get(item.product_id) || 0) + quantity);
+                }
+            }
 
-                // Deduct from seller inventory
-                await conn.execute(
-                    `UPDATE seller_inventory
-                     SET quantity = GREATEST(0, quantity - ?)
-                     WHERE seller_id = ? AND product_id = ?`,
-                    [item.quantity, transfer.seller_id, item.product_id]
+            const shortages = [];
+            for (const productId of [...totals.keys()].sort((a, b) => a - b)) {
+                const quantity = totals.get(productId);
+
+                // Qulflash tartibi updateItemQuantity() dagidek: mahsulot, ombor, keyin sotuvchi
+                const [products] = await conn.execute(
+                    'SELECT name FROM products WHERE id = ? LOCK IN SHARE MODE',
+                    [productId]
                 );
+                await conn.execute(
+                    `INSERT INTO warehouse_inventory (product_id, quantity)
+                     VALUES (?, ?)
+                     ON DUPLICATE KEY UPDATE quantity = quantity + ?`,
+                    [productId, quantity, quantity]
+                );
+                const [sellerInv] = await conn.execute(
+                    'SELECT quantity FROM seller_inventory WHERE seller_id = ? AND product_id = ? FOR UPDATE',
+                    [transfer.seller_id, productId]
+                );
+                const sellerStock = sellerInv[0] ? parseInt(sellerInv[0].quantity) || 0 : 0;
+
+                if (sellerStock < quantity) {
+                    shortages.push(`«${products[0].name}» (o'tkazilgan ${quantity} ta, sotuvchida ${sellerStock} ta)`);
+                    continue;
+                }
+                await conn.execute(
+                    'UPDATE seller_inventory SET quantity = quantity - ? WHERE seller_id = ? AND product_id = ?',
+                    [quantity, transfer.seller_id, productId]
+                );
+            }
+
+            // Xato butun tranzaksiyani bekor qiladi, yuqoridagi o'zgarishlar saqlanmaydi
+            if (shortages.length > 0) {
+                const shown = shortages.slice(0, 5).join(', ');
+                const rest = shortages.length > 5 ? ` va yana ${shortages.length - 5} xil tovar` : '';
+                throw new Error(`O'tkazmani o'chirib bo'lmaydi, sotuvchida tovar yetmaydi: ${shown}${rest}. Qolgan tovarni «Qaytarish» tugmasi bilan omborga qaytaring`);
             }
 
             // Delete transfer (items will be deleted by CASCADE)
             await conn.execute('DELETE FROM stock_transfers WHERE id = ?', [id]);
 
-            // Log audit trail
-            await AuditLog.log('stock_transfers', id, 'delete', { ...transfer, items }, null, user);
-
-            return true;
+            return { ...transfer, items };
         });
+
+        await AuditLog.log('stock_transfers', id, 'delete', deleted, null, user);
+
+        return true;
     }
 }
 

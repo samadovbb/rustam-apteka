@@ -905,6 +905,7 @@ async function editItemQuantity(button) {
             const input = document.getElementById('swal-new-quantity');
             const effect = document.getElementById('swal-quantity-effect');
             const show = () => {
+                Swal.resetValidationMessage();
                 const quantity = parseInt(input.value);
                 if (!quantity || quantity < 1 || quantity === currentQuantity) {
                     effect.textContent = '';
@@ -1019,6 +1020,7 @@ async function addSaleItem(saleId, sellerId) {
             const allOptions = Array.from(select.options);
 
             const showTotal = () => {
+                Swal.resetValidationMessage();
                 const q = parseInt(quantity.value);
                 const p = parseFloat(price.value);
                 total.textContent = (q > 0 && p >= 0) ? `Jami: $${(q * p).toFixed(2)}` : '';

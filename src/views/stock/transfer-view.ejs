@@ -42,18 +42,54 @@
                                 <th><%= lang.table.product %></th>
                                 <th><%= lang.table.barcode %></th>
                                 <th><%= lang.table.quantity %></th>
+                                <th>Sotuvchida hozir</th>
                                 <th><%= lang.table.sellerPrice %></th>
                                 <th><%= lang.table.totalValue %></th>
+                                <th><%= lang.table.actions %></th>
                             </tr>
                         </thead>
                         <tbody>
-                            <% items.forEach(item => { %>
+                            <% items.forEach(item => {
+                                const quantity = parseInt(item.quantity) || 0;
+                                const sellerStock = parseInt(item.seller_stock) || 0;
+                                const returnable = Math.min(quantity, sellerStock);
+                            %>
                                 <tr>
                                     <td><%= item.product_name %></td>
                                     <td><%= item.barcode %></td>
-                                    <td><%= item.quantity %></td>
+                                    <td>
+                                        <%= quantity %>
+                                        <button type="button" onclick="editTransferItemQuantity(this)" class="btn btn-sm btn-link edit-quantity-btn"
+                                                data-transfer-id="<%= transfer.id %>"
+                                                data-item-id="<%= item.id %>"
+                                                data-product-name="<%= item.product_name %>"
+                                                data-quantity="<%= quantity %>"
+                                                data-seller-stock="<%= sellerStock %>"
+                                                data-warehouse-stock="<%= parseInt(item.warehouse_stock) || 0 %>"
+                                                data-product-deleted="<%= item.product_is_deleted ? 1 : 0 %>"
+                                                title="Sonini o'zgartirish" style="padding: 0 5px; font-size: 0.9em;">
+                                            ✏️
+                                        </button>
+                                    </td>
+                                    <td><%= sellerStock %></td>
                                     <td>$<%= parseFloat(item.seller_price || 0).toFixed(2) %></td>
-                                    <td>$<%= (parseFloat(item.seller_price || 0) * parseInt(item.quantity || 0)).toFixed(2) %></td>
+                                    <td>$<%= (parseFloat(item.seller_price || 0) * quantity).toFixed(2) %></td>
+                                    <td>
+                                        <% if (returnable > 0) { %>
+                                            <button type="button" onclick="returnTransferItem(this)" class="btn btn-sm btn-warning return-item-btn" style="white-space: nowrap;"
+                                                    data-transfer-id="<%= transfer.id %>"
+                                                    data-item-id="<%= item.id %>"
+                                                    data-product-name="<%= item.product_name %>"
+                                                    data-quantity="<%= quantity %>"
+                                                    data-seller-stock="<%= sellerStock %>"
+                                                    data-product-deleted="<%= item.product_is_deleted ? 1 : 0 %>"
+                                                    title="Sotuvchida qolganini omborga qaytarish">
+                                                ↩️ Qaytarish
+                                            </button>
+                                        <% } else { %>
+                                            <span style="color: #64748b; font-size: 0.85em;"><%= quantity === 0 ? 'Hammasi qaytarilgan' : 'Sotuvchida qolmagan' %></span>
+                                        <% } %>
+                                    </td>
                                 </tr>
                             <% }) %>
                         </tbody>
@@ -112,10 +148,176 @@ async function editTransferNotes(button) {
     }
 }
 
+// Escape text before putting it into dialog HTML
+function escapeHtml(text) {
+    return String(text == null ? '' : text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// Dialog with one whole-number field. describe(n) gives the line shown while typing,
+// problem(n) gives the reason a number is not accepted (or '').
+async function askQuantity({ title, info, label, value, max, note, confirmText, describe, problem }) {
+    const read = () => {
+        const text = document.getElementById('swal-quantity').value.trim();
+        return /^\d+$/.test(text) ? Number(text) : null;
+    };
+
+    const { value: quantity, isConfirmed } = await Swal.fire({
+        title,
+        html:
+            `<div style="text-align: left; padding: 10px;">` +
+            info.map(([name, text]) => `<p><strong>${escapeHtml(name)}:</strong> ${escapeHtml(text)}</p>`).join('') +
+            `<hr>` +
+            `<label for="swal-quantity" style="display: block; margin-bottom: 5px; font-weight: bold;">${escapeHtml(label)}</label>` +
+            `<input id="swal-quantity" type="number" step="1" min="0" max="${max}" class="swal2-input" value="${value}" style="margin: 0; width: 100%;">` +
+            `<p id="swal-quantity-effect" style="margin-top: 10px; min-height: 1.5em; font-weight: bold;"></p>` +
+            `<p style="margin-top: 6px; color: #666; font-size: 0.85em;">${escapeHtml(note)}</p>` +
+            `</div>`,
+        focusConfirm: false,
+        showCancelButton: true,
+        confirmButtonText: confirmText,
+        cancelButtonText: 'Bekor qilish',
+        confirmButtonColor: '#2563eb',
+        didOpen: () => {
+            const input = document.getElementById('swal-quantity');
+            const effect = document.getElementById('swal-quantity-effect');
+            const show = () => {
+                Swal.resetValidationMessage();
+                const number = read();
+                effect.textContent = (number === null || problem(number)) ? '' : describe(number);
+            };
+            input.addEventListener('input', show);
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    Swal.clickConfirm();
+                }
+            });
+            show();
+            input.focus();
+            input.select();
+        },
+        preConfirm: () => {
+            const number = read();
+            const reason = number === null ? 'Miqdor butun son bo\'lishi kerak' : problem(number);
+            if (reason) {
+                Swal.showValidationMessage(escapeHtml(reason));
+                return false;
+            }
+            return { number };
+        }
+    });
+
+    return isConfirmed ? quantity.number : null;
+}
+
+// Pieces of a product removed from the product list go to a warehouse balance that no page shows
+const DELETED_PRODUCT_NOTE = ' Diqqat: bu mahsulot ro\'yxatdan o\'chirilgan — omborga qaytgani ro\'yxatlarda ko\'rinmaydi va uni qayta o\'tkazib bo\'lmaydi.';
+
+// Send the new quantity of a transferred product; the server moves the difference between warehouse and seller
+async function saveTransferItemQuantity(button, quantity, isReturn) {
+    try {
+        const response = await fetch(`/stock-transfer/${button.dataset.transferId}/item/${button.dataset.itemId}/quantity`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                quantity,
+                expected_quantity: Number(button.dataset.quantity),
+                is_return: isReturn
+            })
+        });
+        const data = await response.json();
+
+        if (data.success) {
+            await Swal.fire({ title: isReturn ? 'Qaytarildi!' : 'Yangilandi!', text: data.message, icon: 'success' });
+            window.location.reload();
+        } else {
+            Swal.fire({ title: 'Xato!', text: data.error, icon: 'error' });
+        }
+    } catch (error) {
+        console.error('Error:', error);
+        Swal.fire({ title: 'Xato!', text: 'Miqdorni saqlashda xatolik yuz berdi', icon: 'error' });
+    }
+}
+
+// Change the quantity of a transferred product: up takes from the warehouse, down gives back to it
+async function editTransferItemQuantity(button) {
+    const current = Number(button.dataset.quantity);
+    const sellerStock = Number(button.dataset.sellerStock);
+    const warehouseStock = Number(button.dataset.warehouseStock);
+    const least = Math.max(0, current - Math.max(0, sellerStock));
+    const isDeleted = button.dataset.productDeleted === '1';
+    const most = isDeleted ? current : current + Math.max(0, warehouseStock);
+
+    const quantity = await askQuantity({
+        title: 'Tovar sonini o\'zgartirish',
+        info: [
+            ['Mahsulot', button.dataset.productName],
+            ['O\'tkazilgan', `${current} ta`],
+            ['Sotuvchida hozir', `${sellerStock} ta`],
+            ['Omborda', `${warehouseStock} ta`]
+        ],
+        label: `Yangi soni (${least} dan ${most} gacha):`,
+        value: current,
+        max: most,
+        note: 'Ko\'paytirilsa — farq ombordan olinib sotuvchiga beriladi, kamaytirilsa — sotuvchidan omborga qaytadi.' + (isDeleted ? DELETED_PRODUCT_NOTE : ''),
+        confirmText: 'Saqlash',
+        describe: (number) => number > current
+            ? `Ombordan sotuvchiga: +${number - current} ta`
+            : (number < current ? `Sotuvchidan omborga: ${current - number} ta` : ''),
+        problem: (number) => {
+            if (number === current) return 'Yangi miqdor eski miqdor bilan bir xil';
+            if (number > most) return isDeleted
+                ? 'Bu mahsulot ro\'yxatdan o\'chirilgan, uni ko\'paytirib bo\'lmaydi'
+                : `Omborda faqat ${warehouseStock} ta bor`;
+            if (number < least) return `Sotuvchida faqat ${sellerStock} ta qolgan, ${least} tadan kam qilib bo'lmaydi`;
+            return '';
+        }
+    });
+
+    if (quantity !== null) {
+        await saveTransferItemQuantity(button, quantity, false);
+    }
+}
+
+// Return what the seller still has of this product to the warehouse
+async function returnTransferItem(button) {
+    const current = Number(button.dataset.quantity);
+    const sellerStock = Number(button.dataset.sellerStock);
+    const returnable = Math.min(current, sellerStock);
+
+    const count = await askQuantity({
+        title: 'Omborga qaytarish',
+        info: [
+            ['Mahsulot', button.dataset.productName],
+            ['O\'tkazilgan', `${current} ta`],
+            ['Sotuvchida hozir', `${sellerStock} ta`]
+        ],
+        label: `Nechta qaytariladi (ko'pi bilan ${returnable} ta):`,
+        value: returnable,
+        max: returnable,
+        note: 'Qaytarilgan tovar sotuvchi qoldig\'idan ayrilib, omborga qo\'shiladi; o\'tkazmadagi soni ham kamayadi.' + (button.dataset.productDeleted === '1' ? DELETED_PRODUCT_NOTE : ''),
+        confirmText: 'Qaytarish',
+        describe: (number) => `O'tkazmada qoladi: ${current - number} ta, sotuvchida: ${sellerStock - number} ta`,
+        problem: (number) => {
+            if (number < 1) return 'Kamida 1 ta kiriting';
+            if (number > returnable) return `Ko'pi bilan ${returnable} ta qaytarish mumkin`;
+            return '';
+        }
+    });
+
+    if (count !== null) {
+        await saveTransferItemQuantity(button, current - count, true);
+    }
+}
+
 async function deleteTransfer(id) {
     const result = await Swal.fire({
         title: 'Ishonchingiz komilmi?',
-        text: 'Bu o\'tkazmani o\'chirishni xohlaysizmi? Bu harakat ombor va sotuvchi inventarizatsiyasini tiklaydi va bekor qilib bo\'lmaydi!',
+        text: 'Bu o\'tkazmani o\'chirishni xohlaysizmi? Hamma tovar sotuvchidan omborga qaytadi, buni bekor qilib bo\'lmaydi! Sotuvchida tovar yetmasa, o\'tkazma o\'chirilmaydi.',
         icon: 'warning',
         showCancelButton: true,
         confirmButtonText: 'Ha, o\'chirish',
@@ -132,7 +334,7 @@ async function deleteTransfer(id) {
                 Swal.fire('O\'chirildi!', data.message, 'success')
                     .then(() => window.location.href = '/stock-transfer');
             } else {
-                Swal.fire('Xato!', data.error, 'error');
+                Swal.fire({ title: 'O\'chirilmadi', text: data.error, icon: 'error' });
             }
         } catch (error) {
             Swal.fire('Xato!', 'O\'chirishda xatolik yuz berdi', 'error');
